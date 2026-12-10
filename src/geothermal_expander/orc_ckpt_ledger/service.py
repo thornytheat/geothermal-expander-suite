@@ -7,7 +7,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from geothermal_expander.orc_ckpt_ledger.contracts import (
     CommitReceipt,
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS well_commits (
     active_sample_count INTEGER NOT NULL,
     state_digest TEXT NOT NULL,
     superseded INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NOT NULL DEFAULT '{}',
     created_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS retraction_log (
@@ -85,7 +86,12 @@ _INSERT_GEN_SQL = (
 _INSERT_COMMIT_SQL = (
     "INSERT INTO well_commits (batch_key, generation, fence_epoch, payload_digest, "
     "sample_keys_json, samples_payload_json, active_sample_count, state_digest, "
-    "superseded, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"
+    "superseded, result_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"
+)
+
+_UPDATE_REPLAY_COMMIT_SQL = (
+    "UPDATE well_commits SET generation = ?, fence_epoch = ?, state_digest = ?, "
+    "result_json = ?, superseded = 0, created_at_ms = ? WHERE batch_key = ?"
 )
 
 
@@ -112,12 +118,24 @@ class OrcCheckpointLedger:
 
     def _init_schema(self, weights: tuple[float, ...], cal_ver: int) -> None:
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_schema()
         row = self._conn.execute("SELECT COUNT(*) AS cnt FROM orc_generations").fetchone()
         if row["cnt"] == 0:
             digest = _digest_state(0, 1, cal_ver, weights, 0)
             self._conn.execute(
                 _INSERT_GEN_SQL,
                 (0, 1, cal_ver, json.dumps(list(weights)), 0, digest, "genesis", "{}", _now_ms()),
+            )
+
+    def _migrate_schema(self) -> None:
+        """Add columns introduced after initial deployments without dropping data."""
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(well_commits)").fetchall()
+        }
+        if "result_json" not in columns:
+            self._conn.execute(
+                "ALTER TABLE well_commits ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'"
             )
 
     def close(self) -> None:
@@ -168,20 +186,47 @@ class OrcCheckpointLedger:
         new_weights: Sequence[float],
         active_sample_count: int,
         metadata: dict[str, Any] | None = None,
+        result_builder: Callable[[CommitReceipt], dict[str, Any]] | None = None,
     ) -> CommitReceipt:
-        """Atomically commit a batch using BEGIN IMMEDIATE optimistic fencing."""
+        """Atomically commit a batch using BEGIN IMMEDIATE optimistic fencing.
+
+        ``result_builder`` renders the commit payload from the receipt inside
+        the write transaction; the payload is persisted so an idempotent replay
+        returns byte-for-byte the original response instead of re-deriving state
+        that has since moved on (weights, drift baseline, staged gradients).
+        """
         if not batch_key.strip():
             raise LedgerError("batch_key must be non-empty")
         meta = dict(metadata or {})
+
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             existing = self._conn.execute(
                 "SELECT * FROM well_commits WHERE batch_key = ?", (batch_key,)
             ).fetchone()
-            if existing is not None:
-                if str(existing["payload_digest"]) != payload_digest:
-                    raise IdempotencyConflictError(f"batch_key {batch_key!r} payload mismatch")
+            if existing is not None and str(existing["payload_digest"]) != payload_digest:
+                # The canonical payload digest covers the full corrected sample
+                # values rather than only sample keys.  Re-sending corrected
+                # readings under the original batch_key is therefore intercepted
+                # as an idempotency conflict (even after a rollback superseded
+                # the original commit) instead of being silently swallowed as a
+                # replay or applied over the rolled-back lineage.
+                raise IdempotencyConflictError(
+                    f"batch_key {batch_key!r} reused with a different payload; "
+                    "corrected readings require a new batch_key"
+                )
+            if existing is not None and not int(existing["superseded"]):
                 self._conn.execute("COMMIT")
+                gen_row = self._conn.execute(
+                    "SELECT metadata_json, calibration_version FROM orc_generations "
+                    "WHERE generation = ?",
+                    (int(existing["generation"]),),
+                ).fetchone()
+                metadata_json = "{}"
+                stored_cal = int(existing["fence_epoch"])  # conservative fallback
+                if gen_row is not None:
+                    metadata_json = str(gen_row["metadata_json"])
+                    stored_cal = int(gen_row["calibration_version"])
                 return CommitReceipt(
                     batch_key=batch_key,
                     generation=int(existing["generation"]),
@@ -190,6 +235,12 @@ class OrcCheckpointLedger:
                     idempotent_replay=True,
                     active_sample_count=int(existing["active_sample_count"]),
                     state_digest=str(existing["state_digest"]),
+                    calibration_version=stored_cal,
+                    sample_keys=tuple(json.loads(existing["sample_keys_json"])),
+                    samples_payload=tuple(json.loads(existing["samples_payload_json"])),
+                    metadata=dict(json.loads(metadata_json)),
+                    stored_result=dict(json.loads(str(existing["result_json"]))),
+                    created_at_ms=int(existing["created_at_ms"]),
                 )
 
             latest = self._conn.execute(
@@ -208,6 +259,20 @@ class OrcCheckpointLedger:
                 next_gen, cur_epoch, calibration_version, weights_tuple, active_sample_count
             )
             now_ms = _now_ms()
+            receipt = CommitReceipt(
+                batch_key=batch_key, generation=next_gen, fence_epoch=cur_epoch,
+                payload_digest=payload_digest, idempotent_replay=False,
+                active_sample_count=active_sample_count, state_digest=digest,
+                calibration_version=calibration_version,
+                sample_keys=tuple(sample_keys),
+                samples_payload=tuple(samples_payload),
+                metadata=meta, created_at_ms=now_ms,
+            )
+            result_json = (
+                json.dumps(result_builder(receipt), sort_keys=True)
+                if result_builder is not None
+                else "{}"
+            )
             self._conn.execute(
                 _INSERT_GEN_SQL,
                 (
@@ -216,19 +281,25 @@ class OrcCheckpointLedger:
                     now_ms,
                 ),
             )
-            self._conn.execute(
-                _INSERT_COMMIT_SQL,
-                (
-                    batch_key, next_gen, cur_epoch, payload_digest, json.dumps(list(sample_keys)),
-                    json.dumps(list(samples_payload)), active_sample_count, digest, now_ms,
-                ),
-            )
+            if existing is not None:
+                # A previously superseded commit with the identical payload is
+                # being re-applied on top of the restored lineage; revive it
+                # rather than violating the batch_key primary key.
+                self._conn.execute(
+                    _UPDATE_REPLAY_COMMIT_SQL,
+                    (next_gen, cur_epoch, digest, result_json, now_ms, batch_key),
+                )
+            else:
+                self._conn.execute(
+                    _INSERT_COMMIT_SQL,
+                    (
+                        batch_key, next_gen, cur_epoch, payload_digest,
+                        json.dumps(list(sample_keys)), json.dumps(list(samples_payload)),
+                        active_sample_count, digest, result_json, now_ms,
+                    ),
+                )
             self._conn.execute("COMMIT")
-            return CommitReceipt(
-                batch_key=batch_key, generation=next_gen, fence_epoch=cur_epoch,
-                payload_digest=payload_digest, idempotent_replay=False,
-                active_sample_count=active_sample_count, state_digest=digest,
-            )
+            return receipt
         except Exception:
             self._conn.execute("ROLLBACK")
             raise

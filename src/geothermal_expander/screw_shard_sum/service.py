@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 import hashlib
 import json
 from typing import Iterable, Sequence
@@ -45,10 +45,18 @@ def pairwise_decimal_tree_sum(values: Sequence[Decimal]) -> Decimal:
 
 
 def _quantize_dec(value: Decimal) -> Decimal:
+    # Quantizing to 12 fractional places raises InvalidOperation once the
+    # integer magnitude exceeds the 28-digit working precision (offsets above
+    # ~1e15).  Fall back to precision rounding there: the tiny fractional tail
+    # is below any meaningful telemetry resolution anyway, and staying finite
+    # keeps high-baseline batches computable instead of aborting the commit.
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PRECISION
         ctx.rounding = ROUND_HALF_EVEN
-        return value.quantize(_QUANT)
+        try:
+            return value.quantize(_QUANT)
+        except InvalidOperation:
+            return +value
 
 
 def _sample_to_leaf(sample: WellheadSample) -> CanonicalLeaf:

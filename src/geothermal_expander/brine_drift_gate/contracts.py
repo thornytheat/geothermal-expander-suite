@@ -25,6 +25,34 @@ class ShardGateWeight:
 
 
 @dataclass(frozen=True, slots=True)
+class BaselineArbitration:
+    """System arbitration over shared vs per-cluster silica baselines.
+
+    Cross-wellhead sharing stabilizes sparse clusters, but a heavily fouled
+    cluster must not drag the clean zone's baseline.  The arbitration keeps an
+    auditable explanation whenever the system overrides the shared baseline.
+    """
+
+    mode: str
+    field_baseline: float
+    cluster_baselines: dict[str, float]
+    contended_clusters: tuple[str, ...]
+    explanation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize arbitration decision to a JSON-safe dictionary."""
+        return {
+            "mode": self.mode,
+            "field_baseline": round(self.field_baseline, 8),
+            "cluster_baselines": {
+                key: round(value, 8) for key, value in sorted(self.cluster_baselines.items())
+            },
+            "contended_clusters": list(self.contended_clusters),
+            "explanation": self.explanation,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class DriftGateDecision:
     """Batch-level gating result after drift attenuation and version fencing."""
 
@@ -35,6 +63,7 @@ class DriftGateDecision:
     shard_weights: tuple[ShardGateWeight, ...]
     confidence_log_norm: float
     baseline_silica_ema: float
+    arbitration: BaselineArbitration | None = None
 
     def weight_for_well(self, well_id: str) -> float:
         """Return effective non-negative weight for a specific wellhead shard."""
@@ -45,7 +74,7 @@ class DriftGateDecision:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize gating decision to a JSON-safe dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "calibration_version": self.calibration_version,
             "fence_epoch": self.fence_epoch,
             "active_shard_count": self.active_shard_count,
@@ -57,3 +86,6 @@ class DriftGateDecision:
                 for item in self.shard_weights
             },
         }
+        if self.arbitration is not None:
+            payload["arbitration"] = self.arbitration.to_dict()
+        return payload

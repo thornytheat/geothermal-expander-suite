@@ -34,6 +34,8 @@ Each sample submitted to `POST /api/v1/wellheads/commit` or loaded from `sample_
 - `well_commits`:
   - `batch_key TEXT PRIMARY KEY` (idempotency key)
   - `generation`, `fence_epoch`, `payload_digest`, `sample_keys_json`, `samples_payload_json`, `active_sample_count`, `state_digest`, `superseded`, `created_at_ms`
+  - `payload_digest` is a canonical digest over the full sample values (not only the sample keys), so corrected readings re-sent under the original `batch_key` are detected as a conflict.
+  - `result_json TEXT NOT NULL DEFAULT '{}'` persists the rendered commit response for exact idempotent replay.
 - `retraction_log`:
   - `retraction_id INTEGER PRIMARY KEY AUTOINCREMENT`
   - `target_key TEXT NOT NULL` (either `well_id` or `well_id:timestamp_ms:sample_seq`)
@@ -67,6 +69,8 @@ Request JSON:
 - `200 OK`: Returns `receipt`, `slice_audit`, `reduction`, `drift_gate`, and `gradient_step`.
 - `400 Bad Request`: Missing required fields or invalid types.
 - `409 Conflict`: Stale `expected_generation` / `expected_fence_epoch`, stale `calibration_version`, or reused `batch_key` with mismatched payload digest.
+
+A reused `batch_key` whose payload digest matches (identical readings) is an idempotent replay: it returns `200 OK` with the byte-for-byte stored response of the original commit, differing only in `receipt.idempotent_replay = true`, and creates no new generation. A reused `batch_key` whose sample *values* changed is a `409 Conflict`; re-send corrected readings under a new `batch_key`. Rejected trial submissions (stale generation/epoch, conflicting payload, stale calibration) never advance the drift gate's accepted calibration version or cross-batch baselines.
 
 ### `GET /api/v1/generations/state`
 Returns `200 OK` with current generation, fence epoch, weights, active sample count, drift gate baseline, retracted keys, and current reduction summary.

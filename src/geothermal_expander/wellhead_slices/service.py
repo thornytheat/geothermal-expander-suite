@@ -82,13 +82,17 @@ def _compute_slice_digest(
     window_cutoff_ms: int,
     active_samples: Sequence[WellheadSample],
 ) -> str:
+    # Digest the full canonical payload, not just the sample keys.  A station may
+    # re-transmit a corrected reading under the original batch_key: the keys stay
+    # identical while the physical values change, and that must surface as an
+    # idempotency conflict instead of being silently accepted as a replay.
     payload = {
         "lot_id": lot_id,
         "window_cutoff_ms": window_cutoff_ms,
-        "keys": [canonical_sample_key(item) for item in active_samples],
+        "samples": [item.to_dict() for item in active_samples],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    return hashlib.sha256(encoded).hexdigest()[:32]
 
 
 class WellheadSliceService:

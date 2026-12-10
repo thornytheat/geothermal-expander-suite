@@ -6,13 +6,9 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from geothermal_expander.brine_drift_gate import BrineDriftGateService
+from geothermal_expander.brine_drift_gate import BrineDriftGateService, StaleCalibrationError
 from geothermal_expander.enthalpy_norm import EnthalpyNormService
-from geothermal_expander.orc_ckpt_ledger import (
-    IdempotencyConflictError,
-    OrcCheckpointLedger,
-    StaleGenerationError,
-)
+from geothermal_expander.orc_ckpt_ledger import OrcCheckpointLedger
 from geothermal_expander.rotor_grad_step import GradientStepConfig, RotorGradientStepper
 from geothermal_expander.screw_shard_sum import ScrewShardReducer
 from geothermal_expander.thermal_parity import FaultReplayReport, ThermalParityProbe
@@ -72,6 +68,39 @@ class ExpanderAlignmentPipeline:
         if payloads:
             self._reducer.ingest_samples([parse_wellhead_sample(item) for item in payloads])
 
+    def _resync_if_ledger_moved(self) -> None:
+        """Align in-memory accumulators with the durable ledger before a write.
+
+        Two pipelines may share one SQLite ledger (e.g. concurrent HTTP workers).
+        If another writer committed, rolled back, or retracted since this
+        instance last synced, the local gate/stepper/reducer are stale; resync
+        them from the ledger so a subsequent commit fences against the real
+        generation instead of polluting local state.
+        """
+        snap = self._ledger.current_snapshot()
+        if (
+            snap.generation == self._stepper.generation
+            and snap.fence_epoch == self._stepper.fence_epoch
+            and snap.calibration_version == self._gate.calibration_version
+        ):
+            return
+        # A fence-epoch bump means another writer rolled back or retracted;
+        # those operations invalidate the drift baseline, so do not carry the
+        # local (pre-rollback) baseline forward.  A plain generation advance by
+        # another writer leaves the local baseline as the best available proxy.
+        baseline = (
+            self._gate.baseline_silica_ema
+            if snap.fence_epoch == self._gate.fence_epoch
+            else 0.15
+        )
+        self._gate.reset_fence(
+            calibration_version=snap.calibration_version,
+            fence_epoch=snap.fence_epoch,
+            baseline_silica_ema=baseline,
+        )
+        self._stepper.reset_from_snapshot(snap)
+        self._rebuild_reducer_from_ledger()
+
     def current_state(self) -> dict[str, Any]:
         """Return synchronized state across ledger, drift gate, reducer, and stepper."""
         snap = self._ledger.current_snapshot()
@@ -91,6 +120,43 @@ class ExpanderAlignmentPipeline:
             "reduction": self._reducer.reduce_current().to_dict(),
         }
 
+    @staticmethod
+    def _replay_payload(receipt: Any) -> dict[str, Any]:
+        """Return the stored original response, marking it as an idempotent replay.
+
+        Re-deriving the response would use the *current* weights and drift
+        baseline, which have moved on since the original commit, so replay
+        numbers would drift from the original.  Serving the persisted response
+        keeps replay reproducible under the same committed generation.
+        """
+        stored = getattr(receipt, "stored_result", None)
+        if stored:
+            payload = json.loads(json.dumps(stored))
+            payload.setdefault("receipt", {})
+            payload["receipt"].update(
+                {
+                    "batch_key": receipt.batch_key,
+                    "generation": receipt.generation,
+                    "fence_epoch": receipt.fence_epoch,
+                    "payload_digest": receipt.payload_digest,
+                    "idempotent_replay": True,
+                    "active_sample_count": receipt.active_sample_count,
+                    "state_digest": receipt.state_digest,
+                }
+            )
+            return payload
+        return {
+            "receipt": {
+                "batch_key": receipt.batch_key,
+                "generation": receipt.generation,
+                "fence_epoch": receipt.fence_epoch,
+                "payload_digest": receipt.payload_digest,
+                "idempotent_replay": True,
+                "active_sample_count": receipt.active_sample_count,
+                "state_digest": receipt.state_digest,
+            }
+        }
+
     def commit_wellhead_lot(
         self,
         *,
@@ -104,6 +170,7 @@ class ExpanderAlignmentPipeline:
         micro_batch_size: int = 2,
     ) -> dict[str, Any]:
         """Slice, normalize, reduce, drift-gate, update weights, and commit atomically."""
+        self._resync_if_ledger_moved()
         snap = self._ledger.current_snapshot()
         exp_gen = snap.generation if expected_generation is None else expected_generation
         exp_epoch = snap.fence_epoch if expected_fence_epoch is None else expected_fence_epoch
@@ -120,24 +187,20 @@ class ExpanderAlignmentPipeline:
         payload_list = [s.to_dict() for s in sliced.active_samples]
 
         if exp_gen != snap.generation or exp_epoch != snap.fence_epoch:
-            try:
-                receipt = self._ledger.commit_batch(
-                    batch_key=batch_key, expected_generation=exp_gen, expected_fence_epoch=exp_epoch,
-                    calibration_version=calibration_version, payload_digest=sliced.slice_digest,
-                    sample_keys=sample_keys, samples_payload=payload_list,
-                    new_weights=snap.weights, active_sample_count=len(sliced.active_samples),
-                )
-            except (StaleGenerationError, IdempotencyConflictError):
-                raise
-            return {
-                "receipt": {
-                    "batch_key": receipt.batch_key, "generation": receipt.generation,
-                    "fence_epoch": receipt.fence_epoch, "idempotent_replay": receipt.idempotent_replay,
-                    "state_digest": receipt.state_digest,
-                },
-                "state": self.current_state(),
-            }
+            # Replay/stale path: the ledger is authoritative.  A matching
+            # batch_key returns the stored result; anything else is rejected
+            # as a stale generation without mutating downstream state.
+            receipt = self._ledger.commit_batch(
+                batch_key=batch_key, expected_generation=exp_gen, expected_fence_epoch=exp_epoch,
+                calibration_version=calibration_version, payload_digest=sliced.slice_digest,
+                sample_keys=sample_keys, samples_payload=payload_list,
+                new_weights=snap.weights, active_sample_count=len(sliced.active_samples),
+            )
+            return self._replay_payload(receipt)
 
+        # Preview the drift gate without mutating accepted state: a ledger
+        # rejection (stale generation, idempotency conflict) must not poison the
+        # calibration version or the shared baseline for later normal batches.
         gate_dec = self._gate.evaluate_shards(
             reduction, moments, calibration_version=calibration_version,
             fence_epoch=exp_epoch, update_baseline=False,
@@ -153,41 +216,56 @@ class ExpanderAlignmentPipeline:
             )
         outcome = shadow.flush_step(generation=exp_gen, fence_epoch=exp_epoch)
 
+        def _build_result(receipt: Any) -> dict[str, Any]:
+            return {
+                "receipt": {
+                    "batch_key": receipt.batch_key,
+                    "generation": receipt.generation,
+                    "fence_epoch": receipt.fence_epoch,
+                    "payload_digest": receipt.payload_digest,
+                    "idempotent_replay": receipt.idempotent_replay,
+                    "active_sample_count": receipt.active_sample_count,
+                    "state_digest": receipt.state_digest,
+                },
+                "slice_audit": {
+                    "total_received": sliced.audit.total_received,
+                    "active_count": sliced.audit.active_count,
+                    "masked_count": sliced.audit.masked_count,
+                    "future_rejected_count": sliced.audit.future_rejected_count,
+                },
+                "reduction": reduction.to_dict(),
+                "drift_gate": gate_dec.to_dict(),
+                "gradient_step": outcome.to_dict(),
+            }
+
         receipt = self._ledger.commit_batch(
             batch_key=batch_key, expected_generation=exp_gen, expected_fence_epoch=exp_epoch,
             calibration_version=calibration_version, payload_digest=sliced.slice_digest,
             sample_keys=sample_keys, samples_payload=payload_list,
             new_weights=outcome.updated_weights, active_sample_count=len(sliced.active_samples),
             metadata={"lot_id": lot_id, "quarantined_wells": list(gate_dec.quarantined_well_ids)},
+            result_builder=_build_result,
         )
-        if not receipt.idempotent_replay:
+        if receipt.idempotent_replay:
+            # A concurrent writer committed this batch_key first; return its
+            # persisted result so the response matches the durable record.
+            return self._replay_payload(receipt)
+
+        # Durable state may now advance: accept the calibration version and
+        # fold this batch into the shared/per-cluster silica baselines.  If a
+        # concurrent writer moved the fence between our commit and this call,
+        # skip the local fold; the ledger is authoritative and the next write
+        # resyncs from it, so we never raise after a successful commit.
+        try:
             self._gate.evaluate_shards(
                 reduction, moments, calibration_version=calibration_version,
                 fence_epoch=exp_epoch, update_baseline=True,
             )
-            self._reducer.ingest_samples(sliced.active_samples)
-            self._stepper.reset_from_snapshot(self._ledger.current_snapshot())
-
-        return {
-            "receipt": {
-                "batch_key": receipt.batch_key,
-                "generation": receipt.generation,
-                "fence_epoch": receipt.fence_epoch,
-                "payload_digest": receipt.payload_digest,
-                "idempotent_replay": receipt.idempotent_replay,
-                "active_sample_count": receipt.active_sample_count,
-                "state_digest": receipt.state_digest,
-            },
-            "slice_audit": {
-                "total_received": sliced.audit.total_received,
-                "active_count": sliced.audit.active_count,
-                "masked_count": sliced.audit.masked_count,
-                "future_rejected_count": sliced.audit.future_rejected_count,
-            },
-            "reduction": reduction.to_dict(),
-            "drift_gate": gate_dec.to_dict(),
-            "gradient_step": outcome.to_dict(),
-        }
+        except StaleCalibrationError:
+            self._resync_if_ledger_moved()
+        self._reducer.ingest_samples(sliced.active_samples)
+        self._stepper.reset_from_snapshot(self._ledger.current_snapshot())
+        return _build_result(receipt)
 
     def rollback_generation(
         self, target_generation: int, reason: str = "operator_rollback"
@@ -249,6 +327,7 @@ class ExpanderAlignmentPipeline:
             calibration_version=new_snap.calibration_version,
             fence_epoch=new_snap.fence_epoch,
             baseline_silica_ema=fresh_gate.baseline_silica_ema,
+            cluster_baselines=fresh_gate.cluster_baselines,
         )
         self._stepper.reset_from_snapshot(new_snap)
         self._rebuild_reducer_from_ledger()

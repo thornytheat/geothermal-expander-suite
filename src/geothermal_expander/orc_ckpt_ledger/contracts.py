@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -58,6 +58,12 @@ class CommitReceipt:
     idempotent_replay: bool
     active_sample_count: int
     state_digest: str
+    calibration_version: int = 0
+    sample_keys: tuple[str, ...] = ()
+    samples_payload: tuple[dict[str, Any], ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+    stored_result: dict[str, Any] = field(default_factory=dict)
+    created_at_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
