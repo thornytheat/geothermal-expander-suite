@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geothermal-expander"
+version = "0.1.0"
+description = "Deterministic micro-batch shard aggregation and isentropic power alignment for dual-fluid geothermal screw expanders."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

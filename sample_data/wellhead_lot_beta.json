@@ -1,0 +1,82 @@
+{
+  "lot_id": "lot-beta-20261209",
+  "window_cutoff_ms": 1733749200000,
+  "calibration_version": 2,
+  "samples": [
+    {
+      "well_id": "WH-W05",
+      "timestamp_ms": 1733749110000,
+      "sample_seq": 201,
+      "brine_enthalpy_kj": 100000741.25,
+      "pressure_drop_kpa": 10000415.4,
+      "mass_flow_kgs": 18.2,
+      "saturation_ratio": 0.908,
+      "rotor_rpm": 2975.0,
+      "isentropic_target_kw": 310.12,
+      "confidence_score": 780.5,
+      "silica_index": 0.18,
+      "active_mask": true,
+      "status_flag": "normal"
+    },
+    {
+      "well_id": "WH-W06",
+      "timestamp_ms": 1733749130000,
+      "sample_seq": 202,
+      "brine_enthalpy_kj": 100000743.80,
+      "pressure_drop_kpa": 10000419.1,
+      "mass_flow_kgs": 18.9,
+      "saturation_ratio": 0.921,
+      "rotor_rpm": 3002.0,
+      "isentropic_target_kw": 321.45,
+      "confidence_score": 779.2,
+      "silica_index": 0.21,
+      "active_mask": true,
+      "status_flag": "normal"
+    },
+    {
+      "well_id": "WH-W07",
+      "timestamp_ms": 1733749150000,
+      "sample_seq": 203,
+      "brine_enthalpy_kj": 100000742.10,
+      "pressure_drop_kpa": 10000416.8,
+      "mass_flow_kgs": 18.5,
+      "saturation_ratio": 0.915,
+      "rotor_rpm": 2988.0,
+      "isentropic_target_kw": 315.80,
+      "confidence_score": -820.0,
+      "silica_index": 0.17,
+      "active_mask": true,
+      "status_flag": "normal"
+    },
+    {
+      "well_id": "WH-DRIFT-9",
+      "timestamp_ms": 1733749170000,
+      "sample_seq": 204,
+      "brine_enthalpy_kj": 100000744.50,
+      "pressure_drop_kpa": 10000420.2,
+      "mass_flow_kgs": 19.0,
+      "saturation_ratio": 0.929,
+      "rotor_rpm": 3015.0,
+      "isentropic_target_kw": 328.90,
+      "confidence_score": 778.0,
+      "silica_index": 1.65,
+      "active_mask": true,
+      "status_flag": "normal"
+    },
+    {
+      "well_id": "WH-DRY-8",
+      "timestamp_ms": 1733749180000,
+      "sample_seq": 205,
+      "brine_enthalpy_kj": 0.0,
+      "pressure_drop_kpa": 0.0,
+      "mass_flow_kgs": 0.0,
+      "saturation_ratio": 0.0,
+      "rotor_rpm": 0.0,
+      "isentropic_target_kw": 0.0,
+      "confidence_score": 999.0,
+      "silica_index": 0.0,
+      "active_mask": false,
+      "status_flag": "dry_well"
+    }
+  ]
+}
